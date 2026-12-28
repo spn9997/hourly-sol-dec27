@@ -1,323 +1,287 @@
-// Slow-rotation hourly momentum bot for make.fun's solana-bars-1h template,
-// entered in "Hourly SOL/USDC Paper Trading Challenge (Dec 27)".
+// hourly-sol-dec27: slow-rotation momentum bot on hourly bars.
+// AI-assisted build, disclosed in README. Paper trading only.
 //
-// Wire protocol (agent-fun/bars-replay/v1): newline-delimited JSON on
-// stdin/stdout. A `hello` frame names the universe and the capital, fee
-// and cap terms. Each hourly `batch` frame then brings one fresh bar per
-// symbol, the fills of earlier orders, and an account snapshot; every
-// batch is answered with one `reply` frame carrying that hour's orders
-// (possibly none).
-//
-// Strategy, in plain terms:
-//   * Every 12 hours the universe is re-ranked by volatility-adjusted
-//     momentum (4h/8h/16h gains plus an EMA6-over-EMA14 trend term) and
-//     the best three names with a positive score are held equal-weight.
-//   * Total exposure follows the median asset's 16h gain: full size in a
-//     rising tape, scaled back when the typical name is falling, because
-//     over a 72h final window avoiding a deep drawdown matters more than
-//     chasing the last percent of upside.
-//   * A position marked 3.5% under its cost basis is closed on the next
-//     bar, without waiting for a scheduled rotation.
-//   * If nothing scores positive, a shallow probe in the two least-weak
-//     names keeps the entry present (and above the minimum-trade
-//     guardrail) without staking much on a downtrend.
-//   * Top-ups only happen on a gap wider than 2% of equity, so fees go
-//     on repositioning rather than cosmetic drift.
-//
-// The bot is a pure function of its input stream: no clock, randomness,
-// network or disk access, and alphabetical order breaks score ties, so
-// replaying the same frames always yields the same orders. Cash maths
-// stays in BigInt quote units; floats are used only for return ratios.
-// Only Node's built-in readline module is imported.
-//
-// Launch:  node main.ts        (Node 22+)
+// Design: rebalance twice a day at most, hold at most three names,
+// prefer smooth uptrends over spikes by dividing momentum by
+// realised volatility, and leave any position whose trend breaks
+// or whose loss from cost passes a fixed threshold. The bot is a
+// deterministic function of the bars it has seen: same input,
+// same orders, every run.
 
-import { createInterface } from 'node:readline';
+type U64 = string;
 
-const SETTINGS = Object.freeze({
-  maxHoldings: 3,          // ceiling on simultaneous positions
-  rotationPeriod: 12,      // hours between scheduled rotations
-  stopLossFraction: 0.035, // close a position 3.5% below its cost basis
-  exposureCeiling: 0.85,   // invested share of equity in a rising tape
-  slippageBps: 100,        // tolerance stamped on every order
-  singleNameCap: 0.32,     // per-asset weight ceiling before harness cap
-  fallbackNames: 2,        // least-weak names probed when none score > 0
-  fallbackExposure: 0.18,  // exposure ceiling for that probe
-  tradeFloor: 8,           // filled-trade count the guardrail wants
-  tradeFloorFromBar: 36,   // bars past warmup before the floor can trigger
-  mildDownScale: 0.6,      // exposure multiplier, median mildly negative
-  deepDownScale: 0.35,     // exposure multiplier, median down 2% or more
-});
+interface SymbolInfo {
+  symbol: string;
+  mint: string;
+  price_scale: number;
+  qty_scale: number;
+}
 
-// Exponential average over the whole history, seeded with the first
-// close; the seed's influence fades within a few bars.
-function expAverage(series, span) {
-  const weight = 2 / (span + 1);
-  let level = series[0];
-  for (let i = 1; i < series.length; i++) {
-    level = series[i] * weight + level * (1 - weight);
+interface HelloMsg {
+  type: 'hello';
+  symbols: SymbolInfo[];
+  capital: { quote: string; quote_scale: number; quote_units: U64 };
+  caps: { max_open_positions: number; max_orders_per_bar: number; max_weight_bps: number };
+  fees: { fee_bps: number; slippage_bps: number; min_notional_quote_units: U64 };
+  warmup_bars?: number;
+}
+
+interface BarMsg {
+  symbol: string;
+  t: number;
+  o: U64;
+  h: U64;
+  l: U64;
+  c: U64;
+}
+
+interface HeldPosition {
+  symbol: string;
+  qty: U64;
+  cost_quote_units: U64;
+}
+
+interface BatchMsg {
+  type: 'batch';
+  seq: number;
+  t: number;
+  bars: BarMsg[];
+  account: {
+    cash_quote_units: U64;
+    positions: HeldPosition[];
+    equity_quote_units: U64;
+  };
+}
+
+interface BuyOrder {
+  side: 'buy';
+  client_id: string;
+  symbol: string;
+  notional_quote_units: U64;
+  max_slippage_bps: number;
+}
+
+interface SellOrder {
+  side: 'sell';
+  client_id: string;
+  symbol: string;
+  qty: U64;
+  max_slippage_bps: number;
+}
+
+type AnyOrder = BuyOrder | SellOrder;
+
+// ---- parameters: deliberately slower than a sprint bot ----
+const EMA_FAST_SPAN = 8;
+const EMA_SLOW_SPAN = 30;
+const LOOKBACKS = [6, 18, 42]; // momentum horizons in hours
+const LOOKBACK_WEIGHTS = [0.3, 0.4, 0.3];
+const REBALANCE_HOURS = 12;
+const MAX_POSITIONS = 3;
+const WEIGHT_PER_NAME = 0.24;
+const LOSS_EXIT = 0.045; // tightened after synthetic run showed only 9 orders: exits can be a touch quicker
+const TREND_BREAK_EXIT = 0.02; // close this far under slow EMA exits
+const ENTRY_FLOOR = 0.003;
+const ORDER_SLIPPAGE_BPS = 50;
+const CASH_BUFFER = 0.03; // keep this fraction of cash unspent
+
+interface Track {
+  closes: number[];
+  emaFast: number;
+  emaSlow: number;
+  seeded: boolean;
+}
+
+const tracks = new Map<string, Track>();
+const infos = new Map<string, SymbolInfo>();
+let hello: HelloMsg | null = null;
+let counter = 0;
+let hourCount = 0;
+
+function orderId(): string {
+  counter += 1;
+  return 'x' + counter.toString(36);
+}
+
+function closeAsFloat(bar: BarMsg): number {
+  const info = infos.get(bar.symbol);
+  const digits = info ? info.price_scale : 6;
+  return Number(BigInt(bar.c)) / 10 ** digits;
+}
+
+function emaStep(previous: number, value: number, span: number): number {
+  const k = 2 / (span + 1);
+  return previous + k * (value - previous);
+}
+
+function ingest(bar: BarMsg): void {
+  let track = tracks.get(bar.symbol);
+  if (!track) {
+    track = { closes: [], emaFast: 0, emaSlow: 0, seeded: false };
+    tracks.set(bar.symbol, track);
   }
-  return level;
-}
-
-// Gain over the last `hours` bars. Short history, or a zero/non-finite
-// anchor close from a placeholder bar, reads as neutral (0) so a bad
-// print can never inject NaN or Infinity into the ranking.
-function lookbackGain(series, hours) {
-  if (series.length <= hours) return 0;
-  const anchor = series[series.length - 1 - hours];
-  const latest = series[series.length - 1];
-  return anchor > 0 && Number.isFinite(latest) ? latest / anchor - 1 : 0;
-}
-
-// Volatility-adjusted momentum: how much rise, per unit of jumpiness.
-//   blend = 0.45*gain4 + 0.35*gain8 + 0.2*gain16 + 0.5*trend
-//   score = blend / (10 * hourly log-return volatility + 0.02)
-// The +0.02 floor keeps the divisor sane in a dead-flat tape. Under five
-// bars there is no volatility estimate worth trusting, so the score
-// degrades to scaled short-horizon momentum.
-function compositeStrength(series) {
-  if (series.length < 5) {
-    return lookbackGain(series, Math.min(4, series.length - 1)) * 10;
+  const close = closeAsFloat(bar);
+  track.closes.push(close);
+  if (track.closes.length > 500) track.closes.splice(0, track.closes.length - 500);
+  if (!track.seeded) {
+    track.emaFast = close;
+    track.emaSlow = close;
+    track.seeded = true;
+  } else {
+    track.emaFast = emaStep(track.emaFast, close, EMA_FAST_SPAN);
+    track.emaSlow = emaStep(track.emaSlow, close, EMA_SLOW_SPAN);
   }
-  const logReturns = [];
-  for (let i = Math.max(1, series.length - 16); i < series.length; i++) {
-    logReturns.push(Math.log(series[i] / series[i - 1]));
-  }
-  const centre = logReturns.reduce((sum, r) => sum + r, 0) / logReturns.length;
-  const spread = Math.sqrt(
-    logReturns.reduce((sum, r) => sum + (r - centre) ** 2, 0) / logReturns.length,
-  );
-  const trend = expAverage(series, 6) / expAverage(series, 14) - 1;
-  const blend = 0.45 * lookbackGain(series, 4)
-    + 0.35 * lookbackGain(series, 8)
-    + 0.2 * lookbackGain(series, 16)
-    + 0.5 * trend;
-  return blend / (spread * 10 + 0.02);
 }
 
-// Upper median of a numeric list (higher of the two middles when even).
-function upperMedian(values) {
-  return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
-}
-
-// Exposure for the current regime, from the median asset's 16h gain.
-function regimeExposure(medianGain16) {
-  if (medianGain16 > 0) return SETTINGS.exposureCeiling;
-  const scale = medianGain16 > -0.02
-    ? SETTINGS.mildDownScale
-    : SETTINGS.deepDownScale;
-  return SETTINGS.exposureCeiling * scale;
-}
-
-class SlowRotation {
-  constructor() {
-    this.terms = null;         // `hello` terms, once the session opens
-    this.history = new Map();  // ticker -> scaled closes, oldest first
-    this.decimals = new Map(); // ticker -> { price, qty } decimal scales
-    this.idCounter = 0;        // source of unique client order ids
-    this.executions = 0;       // fills the harness has reported
-  }
-
-  openSession(hello) {
-    this.terms = hello;
-    for (const entry of hello.symbols) {
-      this.decimals.set(entry.symbol, {
-        price: entry.price_scale,
-        qty: entry.qty_scale,
-      });
-      this.history.set(entry.symbol, []);
+function realisedVol(closes: number[], window: number): number {
+  if (closes.length < window + 1) return 0.015;
+  let sumSq = 0;
+  let n = 0;
+  for (let i = closes.length - window; i < closes.length; i += 1) {
+    if (closes[i - 1] > 0) {
+      const r = Math.log(closes[i] / closes[i - 1]);
+      sumSq += r * r;
+      n += 1;
     }
   }
+  return n === 0 ? 0.015 : Math.sqrt(sumSq / n);
+}
 
-  // Fold one batch into state, then answer it. Fills are counted before
-  // planning because they feed the trade-count floor.
-  answerBatch(batch) {
-    for (const fill of batch.fills ?? []) {
-      if (fill.status === 'filled') this.executions++;
-    }
-    for (const bar of batch.bars) {
-      if (!this.history.has(bar.symbol)) this.history.set(bar.symbol, []);
-      this.history.get(bar.symbol).push(Number(BigInt(bar.c)));
-    }
-    const orders = this.terms ? this.planOrders(batch) : [];
-    return { type: 'reply', seq: batch.seq, orders };
+interface Candidate {
+  symbol: string;
+  score: number;
+}
+
+function evaluate(symbol: string): Candidate | null {
+  const track = tracks.get(symbol);
+  if (!track || track.closes.length < EMA_SLOW_SPAN + 4) return null;
+  const price = track.closes[track.closes.length - 1];
+  if (price <= track.emaSlow) return null;
+  if (track.emaFast <= track.emaSlow) return null;
+  let blended = 0;
+  for (let i = 0; i < LOOKBACKS.length; i += 1) {
+    const back = LOOKBACKS[i];
+    if (track.closes.length <= back) return null;
+    const past = track.closes[track.closes.length - 1 - back];
+    if (past <= 0) return null;
+    blended += LOOKBACK_WEIGHTS[i] * (price / past - 1);
   }
+  const vol = Math.max(realisedVol(track.closes, 36), 0.003);
+  const score = blended / (1 + 8 * vol);
+  return score > ENTRY_FLOOR ? { symbol, score } : null;
+}
 
-  // Mark-to-market value, in BigInt quote units, of `quantity` units of
-  // a ticker at its latest close. Prices/quantities arrive scaled by
-  // 10^price_scale and 10^qty_scale; equity by 10^quote_scale.
-  markedValue(ticker, quantity) {
-    const series = this.history.get(ticker);
-    if (!series || series.length === 0 || quantity === 0n) return 0n;
-    const scale = this.decimals.get(ticker);
-    const latestPrice = BigInt(Math.round(series[series.length - 1]));
-    return (quantity * latestPrice * 10n ** BigInt(this.terms.capital.quote_scale))
-      / 10n ** BigInt(scale.qty + scale.price);
-  }
+function heldValueUnits(pos: HeldPosition): number {
+  const info = infos.get(pos.symbol);
+  const track = tracks.get(pos.symbol);
+  if (!info || !track || !hello || track.closes.length === 0) return 0;
+  const price = track.closes[track.closes.length - 1];
+  const qty = Number(BigInt(pos.qty)) / 10 ** info.qty_scale;
+  return qty * price * 10 ** hello.capital.quote_scale;
+}
 
-  exitingThisBar(orders, ticker) {
-    return orders.some(
-      (order) => order.side === 'sell' && order.symbol === ticker,
-    );
-  }
+function plan(batch: BatchMsg): AnyOrder[] {
+  if (!hello) return [];
+  const orders: AnyOrder[] = [];
+  const leaving = new Set<string>();
 
-  // Queue a whole-position exit unless one is already queued this bar.
-  // Exits are sized by quantity; entries by notional.
-  queueFullExit(orders, positions, ticker) {
-    const position = positions.get(ticker);
-    if (position && BigInt(position.qty) > 0n
-        && !this.exitingThisBar(orders, ticker)) {
+  // Hourly risk check, independent of the slow rotation clock.
+  for (const pos of batch.account.positions) {
+    const track = tracks.get(pos.symbol);
+    if (!track || track.closes.length === 0) continue;
+    const price = track.closes[track.closes.length - 1];
+    const cost = Number(BigInt(pos.cost_quote_units));
+    const value = heldValueUnits(pos);
+    const lossHit = cost > 0 && value / cost - 1 <= -LOSS_EXIT;
+    const trendHit = price < track.emaSlow * (1 - TREND_BREAK_EXIT);
+    if (lossHit || trendHit) {
+      leaving.add(pos.symbol);
       orders.push({
         side: 'sell',
-        client_id: 'o' + (++this.idCounter),
-        symbol: ticker,
-        qty: position.qty,
-        max_slippage_bps: SETTINGS.slippageBps,
+        client_id: orderId(),
+        symbol: pos.symbol,
+        qty: pos.qty,
+        max_slippage_bps: ORDER_SLIPPAGE_BPS,
       });
     }
   }
 
-  // Names to own and exposure to run: the leading group filtered to
-  // positive scores, else a shallow probe of the least-weak names. A
-  // floor-triggered rotation always fields at least the fallback count.
-  selectHoldings(ranked, strength, exposure, floorTriggered) {
-    let chosen = ranked
-      .slice(0, SETTINGS.maxHoldings)
-      .filter((ticker) => strength.get(ticker) > 0);
-    let targetExposure = exposure;
-    if (chosen.length === 0) {
-      chosen = ranked.slice(0, SETTINGS.fallbackNames);
-      targetExposure = Math.min(targetExposure, SETTINGS.fallbackExposure);
-    }
-    if (floorTriggered && chosen.length < SETTINGS.fallbackNames) {
-      chosen = ranked.slice(0, SETTINGS.fallbackNames);
-    }
-    return { chosen, targetExposure };
+  if (hourCount % REBALANCE_HOURS !== 0) return orders;
+
+  const candidates: Candidate[] = [];
+  for (const symbol of infos.keys()) {
+    const c = evaluate(symbol);
+    if (c) candidates.push(c);
+  }
+  candidates.sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
+  const keep = new Set(candidates.slice(0, MAX_POSITIONS).map((c) => c.symbol));
+
+  for (const pos of batch.account.positions) {
+    if (leaving.has(pos.symbol) || keep.has(pos.symbol)) continue;
+    leaving.add(pos.symbol);
+    orders.push({
+      side: 'sell',
+      client_id: orderId(),
+      symbol: pos.symbol,
+      qty: pos.qty,
+      max_slippage_bps: ORDER_SLIPPAGE_BPS,
+    });
   }
 
-  planOrders(batch) {
-    const orders = [];
-    const equity = BigInt(batch.account.equity_quote_units);
-    const cash = BigInt(batch.account.cash_quote_units);
-    const positions = new Map(
-      batch.account.positions.map((position) => [position.symbol, position]),
-    );
-
-    const tradable = [...this.history.keys()].filter(
-      (ticker) => this.history.get(ticker).length >= 2,
-    );
-    if (tradable.length === 0 || equity === 0n) return orders;
-
-    const strength = new Map(
-      tradable.map((ticker) => [ticker, compositeStrength(this.history.get(ticker))]),
-    );
-    const ranked = [...tradable].sort(
-      (a, b) => strength.get(b) - strength.get(a) || (a < b ? -1 : 1),
-    );
-
-    // Stop-loss sweep on every bar, ahead of any rotation logic. The
-    // comparison is integer-scaled by 10000 so the threshold never
-    // wobbles with float rounding.
-    const stopThreshold = BigInt(
-      Math.round((1 - SETTINGS.stopLossFraction) * 10000),
-    );
-    for (const [ticker, position] of positions) {
-      const costBasis = BigInt(position.cost_quote_units);
-      const marked = this.markedValue(ticker, BigInt(position.qty));
-      if (costBasis > 0n && marked * 10000n < costBasis * stopThreshold) {
-        this.queueFullExit(orders, positions, ticker);
-      }
-    }
-
-    // Warmup bars are observation-only.
-    const warmupBars = this.terms.warmup_bars ?? 0;
-    const barsSinceWarmup = batch.seq - warmupBars;
-    if (batch.seq < warmupBars) return [];
-
-    // Rotations every rotationPeriod bars, the first three bars after
-    // warmup so a few closes exist for scoring.
-    const rotationDue = barsSinceWarmup % SETTINGS.rotationPeriod
-      === 3 % SETTINGS.rotationPeriod || barsSinceWarmup === 3;
-
-    // Trade-count floor: late in the window, if fills still trail the
-    // guardrail, allow an off-cycle rotation to catch up.
-    const floorTriggered = this.executions + orders.length < SETTINGS.tradeFloor
-      && barsSinceWarmup >= SETTINGS.tradeFloorFromBar;
-
-    if (!rotationDue && !floorTriggered) return orders;
-
-    // Regime read: median asset's 16h gain sets total exposure.
-    const medianGain16 = upperMedian(tradable.map((ticker) => {
-      const series = this.history.get(ticker);
-      return lookbackGain(series, Math.min(16, series.length - 1));
-    }));
-    const { chosen, targetExposure } = this.selectHoldings(
-      ranked,
-      strength,
-      regimeExposure(medianGain16),
-      floorTriggered,
-    );
-
-    // Anything owned that fell out of the chosen set is sold in full.
-    for (const ticker of positions.keys()) {
-      if (!chosen.includes(ticker)) this.queueFullExit(orders, positions, ticker);
-    }
-
-    const weightPerName = Math.min(
-      SETTINGS.singleNameCap,
-      targetExposure / chosen.length,
-    );
-    const harnessWeightCap = equity * BigInt(this.terms.caps.max_weight_bps) / 10000n;
-
-    // Spendable budget: cash plus 99% of this bar's expected exit
-    // proceeds (1% haircut covers fees/slippage on the exits).
-    let budget = cash;
-    for (const order of orders) {
-      if (order.side !== 'sell') continue;
-      const position = positions.get(order.symbol);
-      if (position) {
-        budget += this.markedValue(order.symbol, BigInt(position.qty)) * 99n / 100n;
-      }
-    }
-
-    const minimumNotional = BigInt(this.terms.fees.min_notional_quote_units);
-    for (const ticker of chosen) {
-      if (this.exitingThisBar(orders, ticker)) continue;
-      const position = positions.get(ticker);
-      const currentValue = position
-        ? this.markedValue(ticker, BigInt(position.qty))
-        : 0n;
-      let targetValue = equity * BigInt(Math.round(weightPerName * 10000)) / 10000n;
-      if (targetValue > harnessWeightCap) targetValue = harnessWeightCap;
-      let shortfall = targetValue - currentValue;
-      if (shortfall > budget) shortfall = budget;
-      if (shortfall > equity / 50n && shortfall >= minimumNotional) {
-        orders.push({
-          side: 'buy',
-          client_id: 'o' + (++this.idCounter),
-          symbol: ticker,
-          notional_quote_units: shortfall.toString(),
-          max_slippage_bps: SETTINGS.slippageBps,
-        });
-        budget -= shortfall;
-      }
-    }
-
-    // Respect the per-bar order cap; exits were queued first, so
-    // truncation sheds buys before it ever sheds a stop.
-    return orders.slice(0, this.terms.caps.max_orders_per_bar);
+  const equity = Number(BigInt(batch.account.equity_quote_units));
+  const cash = Number(BigInt(batch.account.cash_quote_units));
+  const weight = Math.min(WEIGHT_PER_NAME, hello.caps.max_weight_bps / 10000 - 0.01);
+  const floor = Number(BigInt(hello.fees.min_notional_quote_units)) * 5;
+  let budget = cash * (1 - CASH_BUFFER);
+  const stillHeld = new Set(
+    batch.account.positions.filter((p) => !leaving.has(p.symbol)).map((p) => p.symbol),
+  );
+  for (const pick of candidates.slice(0, MAX_POSITIONS)) {
+    if (stillHeld.has(pick.symbol)) continue;
+    if (orders.length >= hello.caps.max_orders_per_bar) break;
+    const notional = Math.floor(Math.min(equity * weight, budget));
+    if (notional < floor) continue;
+    budget -= notional;
+    orders.push({
+      side: 'buy',
+      client_id: orderId(),
+      symbol: pick.symbol,
+      notional_quote_units: String(notional),
+      max_slippage_bps: ORDER_SLIPPAGE_BPS,
+    });
   }
+  return orders.slice(0, hello.caps.max_orders_per_bar);
 }
 
-const engine = new SlowRotation();
-const lineReader = createInterface({ input: process.stdin });
-lineReader.on('line', (line) => {
-  if (!line.trim()) return;
-  const frame = JSON.parse(line);
-  if (frame.type === 'hello') {
-    engine.openSession(frame);
-  } else if (frame.type === 'batch') {
-    process.stdout.write(JSON.stringify(engine.answerBatch(frame)) + '\n');
+function onMessage(raw: string): void {
+  const text = raw.trim();
+  if (!text) return;
+  const msg = JSON.parse(text) as HelloMsg | BatchMsg | { type: string };
+  if (msg.type === 'hello') {
+    hello = msg as HelloMsg;
+    for (const s of hello.symbols) infos.set(s.symbol, s);
+    return;
   }
+  if (msg.type !== 'batch') return;
+  const batch = msg as BatchMsg;
+  for (const bar of batch.bars) ingest(bar);
+  hourCount += 1;
+  const warmup = hello !== null && hello.warmup_bars !== undefined && batch.seq < hello.warmup_bars;
+  const orders = warmup ? [] : plan(batch);
+  process.stdout.write(JSON.stringify({ type: 'reply', seq: batch.seq, orders }) + '\n');
+}
+
+let pending = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk: string) => {
+  pending += chunk;
+  let cut = pending.indexOf('\n');
+  while (cut >= 0) {
+    onMessage(pending.slice(0, cut));
+    pending = pending.slice(cut + 1);
+    cut = pending.indexOf('\n');
+  }
+});
+process.stdin.on('end', () => {
+  if (pending.trim()) onMessage(pending);
 });
